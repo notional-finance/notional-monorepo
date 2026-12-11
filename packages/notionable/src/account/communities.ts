@@ -109,9 +109,94 @@ export async function checkCommunityMembership(account: string) {
   ).filter((m) => m !== undefined) as Community[];
 }
 
-export function checkSanctionedAddress(account: string) {
+const DEFAULT_CHAINALYSIS_ORACLE =
+  '0x40c57923924b5c5c5455c48d93317139addac8fb';
+const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const SANCTIONS_API_TIMEOUT_MS = 5_000;
+
+export interface SanctionsCheckOptions {
+  apiUrl?: string;
+  oracleAddress?: string;
+}
+
+function readEnv(name: string): string {
+  if (typeof process === 'undefined' || !process.env) return '';
+  return (process.env[name] || '').trim();
+}
+
+/**
+ * Checks an address against an HTTPS sanctions API (`GET <base>/v1/check/<address>?only=sanctions`).
+ * Fails closed (throws) on invalid/non-HTTPS URLs, embedded credentials, non-2xx responses,
+ * timeouts, incomplete coverage, or unrecognized statuses.
+ */
+export async function checkSanctionedViaApi(
+  account: string,
+  apiUrl: string
+): Promise<boolean> {
+  let base: URL;
+  try {
+    base = new URL(apiUrl.trim());
+  } catch {
+    throw new Error('Invalid sanctions API URL');
+  }
+  if (base.protocol !== 'https:' || base.username || base.password) {
+    throw new Error(
+      'Sanctions API URL must use https without embedded credentials'
+    );
+  }
+  const basePath = base.pathname.replace(/\/+$/, '');
+  const endpoint = new URL(base.origin);
+  endpoint.pathname = `${basePath}/v1/check/${encodeURIComponent(account)}`;
+  endpoint.searchParams.set('only', 'sanctions');
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SANCTIONS_API_TIMEOUT_MS);
+  try {
+    const res = await fetch(endpoint.toString(), {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Sanctions API HTTP ${res.status}`);
+    const data = (await res.json()) as {
+      sanctions?: { complete?: unknown; status?: unknown };
+    };
+    if (data?.sanctions?.complete !== true) {
+      throw new Error('Sanctions API returned incomplete coverage');
+    }
+    const status = data.sanctions.status;
+    if (status === 'SANCTIONED') return true;
+    if (status === 'NONE' || status === 'UNSANCTIONED') return false;
+    throw new Error('Sanctions API returned unrecognized status');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Screens an account for sanctions.
+ *
+ * Note: Chainalysis stopped updating its public on-chain sanctions oracle
+ * (`0x40c57923924b5c5c5455c48d93317139addac8fb`) in March 2026. Pass
+ * `options.apiUrl` (or set `SANCTIONS_API_URL`) to use an HTTPS sanctions API,
+ * or pass `options.oracleAddress` (or `SANCTIONS_ORACLE_ADDRESS`) to point at
+ * another maintained `isSanctioned(address)` contract.
+ */
+export async function checkSanctionedAddress(
+  account: string,
+  options?: SanctionsCheckOptions
+): Promise<boolean> {
+  const apiUrl = options?.apiUrl?.trim() || readEnv('SANCTIONS_API_URL');
+  if (apiUrl) {
+    return checkSanctionedViaApi(account, apiUrl);
+  }
+  const customOracle =
+    options?.oracleAddress?.trim() || readEnv('SANCTIONS_ORACLE_ADDRESS');
+  const oracleAddress =
+    customOracle && EVM_ADDRESS_RE.test(customOracle)
+      ? customOracle
+      : DEFAULT_CHAINALYSIS_ORACLE;
   const sanctionList = new Contract(
-    '0x40c57923924b5c5c5455c48d93317139addac8fb',
+    oracleAddress,
     ['function isSanctioned(address) view returns (bool)'],
     getProviderFromNetwork(Network.mainnet)
   );
